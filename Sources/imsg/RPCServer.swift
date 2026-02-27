@@ -15,6 +15,7 @@ final class RPCServer {
   let subscriptions = SubscriptionStore()
   let verbose: Bool
   let sendMessage: (MessageSendOptions) throws -> Void
+  let sendReaction: (ReactionSendOptions) throws -> Void
   let startTyping: (String) throws -> Void
   let stopTyping: (String) throws -> Void
 
@@ -23,6 +24,9 @@ final class RPCServer {
     verbose: Bool,
     output: RPCOutput = RPCWriter(),
     sendMessage: @escaping (MessageSendOptions) throws -> Void = { try MessageSender().send($0) },
+    sendReaction: @escaping (ReactionSendOptions) throws -> Void = {
+      try ReactionSender.sendReaction($0)
+    },
     startTyping: @escaping (String) throws -> Void = {
       try TypingIndicator.startTyping(chatIdentifier: $0)
     },
@@ -36,6 +40,7 @@ final class RPCServer {
     self.verbose = verbose
     self.output = output
     self.sendMessage = sendMessage
+    self.sendReaction = sendReaction
     self.startTyping = startTyping
     self.stopTyping = stopTyping
   }
@@ -98,6 +103,8 @@ final class RPCServer {
         try await handleWatchUnsubscribe(id: id, params: params)
       case "send":
         try await handleSend(params: params, id: id)
+      case "react":
+        try await handleReact(params: params, id: id)
       case "typing.start":
         try await handleTyping(params: params, id: id, start: true)
       case "typing.stop":
@@ -109,7 +116,7 @@ final class RPCServer {
       output.sendError(id: id, error: err)
     } catch let err as IMsgError {
       switch err {
-      case .invalidService, .invalidChatTarget:
+      case .invalidService, .invalidChatTarget, .invalidReaction:
         output.sendError(
           id: id,
           error: RPCError.invalidParams(err.errorDescription ?? "invalid params")

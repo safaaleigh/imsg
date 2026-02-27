@@ -5,14 +5,16 @@ import IMsgCore
 enum ReactCommand {
   static let spec = CommandSpec(
     name: "react",
-    abstract: "Send a tapback reaction to the most recent message",
+    abstract: "Send a tapback reaction to a message",
     discussion: """
-      Sends a tapback reaction to the most recent incoming message in the specified chat.
+      Sends a tapback reaction to a message in the specified chat.
 
-      IMPORTANT LIMITATIONS:
-      - Only reacts to the MOST RECENT incoming message in the conversation
-      - Requires Messages.app to be running
-      - Uses UI automation (System Events) which requires accessibility permissions
+      By default, reacts to the most recent incoming message. Use --message-guid
+      to target a specific message.
+
+      Requires Messages.app to be running. Uses the IMCore private framework
+      for programmatic reactions, with UI automation fallback for standard tapbacks
+      when IMCore is unavailable.
 
       Reaction types:
         love (❤️), like (👍), dislike (👎), laugh (😂), emphasis (‼️), question (❓)
@@ -23,16 +25,31 @@ enum ReactCommand {
         options: CommandSignatures.baseOptions() + [
           .make(label: "chatID", names: [.long("chat-id")], help: "chat rowid to react in"),
           .make(
+            label: "chatIdentifier", names: [.long("chat-identifier")],
+            help: "chat identifier (e.g. iMessage;+;chat...)"),
+          .make(label: "chatGUID", names: [.long("chat-guid")], help: "chat guid"),
+          .make(label: "to", names: [.long("to")], help: "phone number or email"),
+          .make(
             label: "reaction", names: [.long("reaction"), .short("r")],
             help: "reaction type: love, like, dislike, laugh, emphasis, question, or emoji"),
+          .make(
+            label: "messageGUID", names: [.long("message-guid")],
+            help: "GUID of the specific message to react to (default: most recent)"),
+          .make(
+            label: "service", names: [.long("service")], help: "service: imessage|sms (for --to)"),
         ],
-        flags: []
+        flags: [
+          .make(
+            label: "remove", names: [.long("remove")],
+            help: "remove the reaction instead of adding it"),
+        ]
       )
     ),
     usageExamples: [
       "imsg react --chat-id 1 --reaction like",
-      "imsg react --chat-id 1 -r love",
-      "imsg react --chat-id 1 -r 🎉",
+      "imsg react --chat-id 1 -r love --message-guid ABC-123",
+      "imsg react --to +14155551212 -r 🎉",
+      "imsg react --chat-id 1 -r like --remove",
     ]
   ) { values, runtime in
     try await run(values: values, runtime: runtime)
@@ -42,13 +59,13 @@ enum ReactCommand {
     values: ParsedValues,
     runtime: RuntimeOptions,
     storeFactory: @escaping (String) throws -> MessageStore = { try MessageStore(path: $0) },
+    reactionSender: @escaping (ReactionSendOptions) throws -> Void = {
+      try ReactionSender.sendReaction($0)
+    },
     appleScriptRunner: @escaping (String, [String]) throws -> Void = { source, arguments in
       try runAppleScript(source, arguments: arguments)
     }
   ) async throws {
-    guard let chatID = values.optionInt64("chatID") else {
-      throw ParsedValuesError.missingOption("chat-id")
-    }
     guard let reactionString = values.option("reaction") else {
       throw ParsedValuesError.missingOption("reaction")
     }
@@ -59,37 +76,108 @@ enum ReactCommand {
       throw IMsgError.invalidReaction(reactionString)
     }
 
-    // Get chat info for the GUID
     let dbPath = values.option("db") ?? MessageStore.defaultPath
-    let store = try storeFactory(dbPath)
-    guard let chatInfo = try store.chatInfo(chatID: chatID) else {
-      throw IMsgError.chatNotFound(chatID: chatID)
-    }
+    let messageGUID = values.option("messageGUID")
+    let remove = values.flag("remove")
 
-    let chatLookup = preferredChatLookup(chatInfo: chatInfo)
-
-    // Send the reaction via AppleScript + System Events
-    try sendReaction(
-      reactionType: reactionType,
-      chatGUID: chatInfo.guid,
-      chatLookup: chatLookup,
-      appleScriptRunner: appleScriptRunner
+    let input = ChatTargetInput(
+      recipient: values.option("to") ?? "",
+      chatID: values.optionInt64("chatID"),
+      chatIdentifier: values.option("chatIdentifier") ?? "",
+      chatGUID: values.option("chatGUID") ?? ""
     )
 
+    // Require at least one chat targeting option
+    if !input.hasChatTarget && input.recipient.isEmpty {
+      throw ParsedValuesError.missingOption("chat-id, chat-identifier, chat-guid, or to")
+    }
+    // Don't allow mixing --to with chat-* options
+    if input.hasChatTarget && !input.recipient.isEmpty {
+      throw ParsedValuesError.invalidOption("to")
+    }
+
+    let store = try storeFactory(dbPath)
+
+    // Resolve the chat identifier for IMCore
+    let chatIdentifier: String
+    if input.hasChatTarget {
+      let resolvedTarget = try await ChatTargetResolver.resolveChatTarget(
+        input: input,
+        lookupChat: { chatID in try store.chatInfo(chatID: chatID) },
+        unknownChatError: { chatID in IMsgError.chatNotFound(chatID: chatID) }
+      )
+      guard let preferred = resolvedTarget.preferredIdentifier else {
+        throw IMsgError.invalidChatTarget("Missing chat identifier or guid")
+      }
+      chatIdentifier = preferred
+    } else {
+      // Direct recipient: build chat identifier from --to + --service
+      let serviceRaw = values.option("service") ?? "imessage"
+      chatIdentifier = try ChatTargetResolver.directTypingIdentifier(
+        recipient: input.recipient,
+        serviceRaw: serviceRaw,
+        invalidServiceError: { _ in IMsgError.invalidService(serviceRaw) }
+      )
+    }
+
+    // Try IMCore-based reaction sender first
+    do {
+      try reactionSender(
+        ReactionSendOptions(
+          chatIdentifier: chatIdentifier,
+          reactionType: reactionType,
+          messageGUID: messageGUID,
+          remove: remove
+        )
+      )
+    } catch {
+      // If we have a specific message-guid, we can't fallback to UI automation
+      if messageGUID != nil {
+        throw error
+      }
+      // If removing, we can't fallback to UI automation
+      if remove {
+        throw error
+      }
+
+      // Fallback: use UI automation for standard tapbacks on most recent message
+      // This requires --chat-id to look up chat info for the UI automation approach
+      guard let chatID = values.optionInt64("chatID") else {
+        throw error
+      }
+      guard let chatInfo = try store.chatInfo(chatID: chatID) else {
+        throw IMsgError.chatNotFound(chatID: chatID)
+      }
+
+      let chatLookup = preferredChatLookup(chatInfo: chatInfo)
+      try sendReactionViaUI(
+        reactionType: reactionType,
+        chatGUID: chatInfo.guid,
+        chatLookup: chatLookup,
+        appleScriptRunner: appleScriptRunner
+      )
+    }
+
+    let action = remove ? "Removed" : "Sent"
     if runtime.jsonOutput {
       let result = ReactResult(
         success: true,
-        chatID: chatID,
+        chatIdentifier: chatIdentifier,
         reactionType: reactionType.name,
-        reactionEmoji: reactionType.emoji
+        reactionEmoji: reactionType.emoji,
+        messageGUID: messageGUID,
+        removed: remove
       )
       try JSONLines.print(result)
     } else {
-      print("Sent \(reactionType.emoji) reaction to chat \(chatID)")
+      let target = messageGUID.map { " on message \($0)" } ?? ""
+      print("\(action) \(reactionType.emoji) reaction\(target)")
     }
   }
 
-  private static func sendReaction(
+  // MARK: - UI Automation Fallback
+
+  private static func sendReactionViaUI(
     reactionType: ReactionType,
     chatGUID: String,
     chatLookup: String,
@@ -190,7 +278,7 @@ enum ReactCommand {
     return scalar.properties.isEmoji || scalar.properties.isEmojiPresentation
   }
 
-  private static func runAppleScript(_ source: String, arguments: [String]) throws {
+  static func runAppleScript(_ source: String, arguments: [String]) throws {
     let process = Process()
     process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
     process.arguments = ["-l", "AppleScript", "-"] + arguments
@@ -217,14 +305,18 @@ enum ReactCommand {
 
 struct ReactResult: Codable {
   let success: Bool
-  let chatID: Int64
+  let chatIdentifier: String
   let reactionType: String
   let reactionEmoji: String
+  let messageGUID: String?
+  let removed: Bool
 
   enum CodingKeys: String, CodingKey {
     case success
-    case chatID = "chat_id"
+    case chatIdentifier = "chat_identifier"
     case reactionType = "reaction_type"
     case reactionEmoji = "reaction_emoji"
+    case messageGUID = "message_guid"
+    case removed
   }
 }

@@ -317,6 +317,147 @@ func rpcTypingRejectsChatAndRecipient() async throws {
 }
 
 @Test
+func rpcReactResolvesChatID() async throws {
+  let store = try CommandTestDatabase.makeStoreForRPC()
+  let output = TestRPCOutput()
+  var captured: ReactionSendOptions?
+  let server = RPCServer(
+    store: store,
+    verbose: false,
+    output: output,
+    sendReaction: { options in captured = options }
+  )
+
+  let line =
+    #"{"jsonrpc":"2.0","id":"30","method":"react","params":{"chat_id":1,"reaction":"love"}}"#
+  await server.handleLineForTesting(line)
+
+  #expect(captured?.chatIdentifier == "iMessage;+;chat123")
+  #expect(captured?.reactionType == .love)
+  #expect(captured?.messageGUID == nil)
+  #expect(captured?.remove == false)
+  let result = output.responses.first?["result"] as? [String: Any]
+  #expect(result?["ok"] as? Bool == true)
+  #expect(result?["reaction_type"] as? String == "love")
+  #expect(result?["reaction_emoji"] as? String == "❤️")
+}
+
+@Test
+func rpcReactPassesMessageGUID() async throws {
+  let store = try CommandTestDatabase.makeStoreForRPC()
+  let output = TestRPCOutput()
+  var captured: ReactionSendOptions?
+  let server = RPCServer(
+    store: store,
+    verbose: false,
+    output: output,
+    sendReaction: { options in captured = options }
+  )
+
+  let line =
+    #"{"jsonrpc":"2.0","id":"31","method":"react","params":{"chat_id":1,"reaction":"like","message_guid":"msg-123"}}"#
+  await server.handleLineForTesting(line)
+
+  #expect(captured?.messageGUID == "msg-123")
+  #expect(captured?.reactionType == .like)
+}
+
+@Test
+func rpcReactPassesRemoveFlag() async throws {
+  let store = try CommandTestDatabase.makeStoreForRPC()
+  let output = TestRPCOutput()
+  var captured: ReactionSendOptions?
+  let server = RPCServer(
+    store: store,
+    verbose: false,
+    output: output,
+    sendReaction: { options in captured = options }
+  )
+
+  let line =
+    #"{"jsonrpc":"2.0","id":"32","method":"react","params":{"chat_id":1,"reaction":"like","remove":true}}"#
+  await server.handleLineForTesting(line)
+
+  #expect(captured?.remove == true)
+  let result = output.responses.first?["result"] as? [String: Any]
+  #expect(result?["removed"] as? Bool == true)
+}
+
+@Test
+func rpcReactResolvesDirectRecipient() async throws {
+  let store = try CommandTestDatabase.makeStoreForRPC()
+  let output = TestRPCOutput()
+  var captured: ReactionSendOptions?
+  let server = RPCServer(
+    store: store,
+    verbose: false,
+    output: output,
+    sendReaction: { options in captured = options }
+  )
+
+  let line =
+    #"{"jsonrpc":"2.0","id":"33","method":"react","params":{"to":"+15551234567","reaction":"laugh","service":"sms"}}"#
+  await server.handleLineForTesting(line)
+
+  #expect(captured?.chatIdentifier == "SMS;-;+15551234567")
+  #expect(captured?.reactionType == .laugh)
+}
+
+@Test
+func rpcReactRejectsMissingReaction() async throws {
+  let store = try CommandTestDatabase.makeStoreForRPC()
+  let output = TestRPCOutput()
+  let server = RPCServer(store: store, verbose: false, output: output)
+
+  let line = #"{"jsonrpc":"2.0","id":"34","method":"react","params":{"chat_id":1}}"#
+  await server.handleLineForTesting(line)
+
+  let error = output.errors.first?["error"] as? [String: Any]
+  #expect(int64Value(error?["code"]) == -32602)
+}
+
+@Test
+func rpcReactRejectsMissingTarget() async throws {
+  let store = try CommandTestDatabase.makeStoreForRPC()
+  let output = TestRPCOutput()
+  let server = RPCServer(store: store, verbose: false, output: output)
+
+  let line = #"{"jsonrpc":"2.0","id":"35","method":"react","params":{"reaction":"like"}}"#
+  await server.handleLineForTesting(line)
+
+  let error = output.errors.first?["error"] as? [String: Any]
+  #expect(int64Value(error?["code"]) == -32602)
+}
+
+@Test
+func rpcReactRejectsChatAndRecipient() async throws {
+  let store = try CommandTestDatabase.makeStoreForRPC()
+  let output = TestRPCOutput()
+  let server = RPCServer(store: store, verbose: false, output: output)
+
+  let line =
+    #"{"jsonrpc":"2.0","id":"36","method":"react","params":{"chat_id":1,"to":"+15551234567","reaction":"like"}}"#
+  await server.handleLineForTesting(line)
+
+  let error = output.errors.first?["error"] as? [String: Any]
+  #expect(int64Value(error?["code"]) == -32602)
+}
+
+@Test
+func rpcReactRejectsInvalidReaction() async throws {
+  let store = try CommandTestDatabase.makeStoreForRPC()
+  let output = TestRPCOutput()
+  let server = RPCServer(store: store, verbose: false, output: output)
+
+  let line =
+    #"{"jsonrpc":"2.0","id":"37","method":"react","params":{"chat_id":1,"reaction":"invalid"}}"#
+  await server.handleLineForTesting(line)
+
+  let error = output.errors.first?["error"] as? [String: Any]
+  #expect(int64Value(error?["code"]) == -32602)
+}
+
+@Test
 func rpcWatchSubscribeEmitsNotificationAndUnsubscribe() async throws {
   let store = try CommandTestDatabase.makeStoreForRPC()
   let output = TestRPCOutput()

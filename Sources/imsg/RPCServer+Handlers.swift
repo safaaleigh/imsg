@@ -172,6 +172,75 @@ extension RPCServer {
     respond(id: id, result: ["ok": true])
   }
 
+  func handleReact(params: [String: Any], id: Any?) async throws {
+    let reactionString = stringParam(params["reaction"]) ?? ""
+    guard !reactionString.isEmpty else {
+      throw RPCError.invalidParams("reaction is required")
+    }
+    guard let reactionType = ReactionType.parse(reactionString) else {
+      throw RPCError.invalidParams("invalid reaction: \(reactionString)")
+    }
+
+    let input = ChatTargetInput(
+      recipient: stringParam(params["to"]) ?? "",
+      chatID: int64Param(params["chat_id"]),
+      chatIdentifier: stringParam(params["chat_identifier"]) ?? "",
+      chatGUID: stringParam(params["chat_guid"]) ?? ""
+    )
+
+    // Require at least one chat targeting option
+    if !input.hasChatTarget && input.recipient.isEmpty {
+      throw RPCError.invalidParams("chat_id, chat_identifier, chat_guid, or to is required")
+    }
+    if input.hasChatTarget && !input.recipient.isEmpty {
+      throw RPCError.invalidParams("use to or chat_*; not both")
+    }
+
+    let chatIdentifier: String
+    if input.hasChatTarget {
+      let resolvedTarget = try await ChatTargetResolver.resolveChatTarget(
+        input: input,
+        lookupChat: { chatID in try await cache.info(chatID: chatID) },
+        unknownChatError: { chatID in
+          RPCError.invalidParams("unknown chat_id \(chatID)")
+        }
+      )
+      guard let preferred = resolvedTarget.preferredIdentifier else {
+        throw RPCError.invalidParams("missing chat identifier or guid")
+      }
+      chatIdentifier = preferred
+    } else {
+      let serviceRaw = stringParam(params["service"]) ?? "imessage"
+      chatIdentifier = try ChatTargetResolver.directTypingIdentifier(
+        recipient: input.recipient,
+        serviceRaw: serviceRaw,
+        invalidServiceError: { _ in RPCError.invalidParams("invalid service") }
+      )
+    }
+
+    let messageGUID = stringParam(params["message_guid"])
+    let remove = boolParam(params["remove"]) ?? false
+
+    try sendReaction(
+      ReactionSendOptions(
+        chatIdentifier: chatIdentifier,
+        reactionType: reactionType,
+        messageGUID: messageGUID,
+        remove: remove
+      )
+    )
+
+    respond(
+      id: id,
+      result: [
+        "ok": true,
+        "reaction_type": reactionType.name,
+        "reaction_emoji": reactionType.emoji,
+        "removed": remove,
+      ] as [String: Any]
+    )
+  }
+
   func handleSend(params: [String: Any], id: Any?) async throws {
     let text = stringParam(params["text"]) ?? ""
     let file = stringParam(params["file"]) ?? ""

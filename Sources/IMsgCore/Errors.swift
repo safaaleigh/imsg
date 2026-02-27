@@ -8,6 +8,7 @@ public enum IMsgError: LocalizedError, Sendable {
   case appleScriptFailure(String)
   case typingIndicatorFailed(String)
   case invalidReaction(String)
+  case reactionFailed(String)
   case chatNotFound(chatID: Int64)
 
   public var errorDescription: String? {
@@ -46,6 +47,8 @@ public enum IMsgError: LocalizedError, Sendable {
         Valid reactions: love, like, dislike, laugh, emphasis, question
         Or use an emoji for custom reactions (e.g., 🎉)
         """
+    case .reactionFailed(let message):
+      return "Reaction failed: \(message)"
     case .chatNotFound(let chatID):
       return "Chat not found: \(chatID)"
     }
